@@ -51,7 +51,7 @@ One file per upstream, `upstreams.d/<name>.json`, in the directory named by `ups
 - `url` (required): loopback or tailnet only, http or https; anything else is refused.
 - `title`, `tools` (`allow` / `deny`, same rules as above), `headers`, `credentials`: exactly as in the `upstreams` block of config.json.
 - `name` (optional): if present it must equal the file name.
-- Written and read by `mcpctl add`, type-checked and otherwise ignored by the gateway: `source`, `run`, `port`, `envFile`, `unit`, `http`, `install`.
+- Written and read by `mcpctl add`, type-checked and otherwise ignored by the gateway: `source`, `run`, `port`, `envFile`, `unit`, `http`, `install`, `autoOk`.
 - `snapshot`, `approved` and `tools.strict`: tool review state, see [Managing tools](#managing-tools-mcpctl).
 - Unknown fields are an error, so a typo such as `tool` can never silently drop a policy.
 
@@ -74,12 +74,35 @@ mcpctl remove books                    # keeps the env file; --delete-env remove
 - The git URL or package and the `--run` command come only from your command line, never from the downloaded files. Nothing goes through a shell. Never put a secret in `--run`, `--install` or the URL: use the env file.
 - A stdio server (the default) runs behind the runner. With `--http` the command serves streamable HTTP itself: it gets `PORT`, `HOST=127.0.0.1` and the env file, `{port}` in `--run` is replaced, and `--path` changes the URL path from `/mcp`. A server found listening beyond loopback on its port is stopped.
 - `--install "<cmd>"` (repeatable) replaces the default dependency step for git, and runs after it for npm.
-- Running `add` again for the same name updates it (flags you leave out are kept), restarts it and prints the tool diff. Port, tool policy and env file stay. There is no rollback yet.
+- Running `add` again for the same name updates it (flags you leave out are kept), restarts it and prints the tool diff. Port, tool policy and env file stay. `add` does not roll back; use `update` for new versions.
 - `--claude` also registers the loopback URL with Claude Code on this host (`claude mcp add -s user`). Local use is not filtered by the gateway's policy.
 - `remove` deletes the manifest (the gateway unpublishes it and its sign-ins are revoked), the unit and `~/mcp/<name>`. It only touches what `add` created.
 - `--dry-run` on `add` and `remove` prints the plan and changes nothing.
-- A gateway older than this rejects manifests that use `http` or `install`: update and restart it first.
-- Directories and programs can be redirected with `MCPCTL_APPS_DIR`, `MCPCTL_UNIT_DIR`, `MCPCTL_ENV_DIR`, `MCPCTL_PORTS` (`from-to`), `MCPCTL_SYSTEMCTL`, `MCPCTL_NPM`, `MCPCTL_CLAUDE`.
+- A gateway older than this rejects manifests that use `http`, `install` or `autoOk`: update and restart it first.
+- Directories and programs can be redirected with `MCPCTL_APPS_DIR`, `MCPCTL_UNIT_DIR`, `MCPCTL_ENV_DIR`, `MCPCTL_PORTS` (`from-to`), `MCPCTL_SYSTEMCTL`, `MCPCTL_NPM`, `MCPCTL_CLAUDE`, `MCPCTL_TAILSCALE`, `MCPCTL_GATEWAY_UNIT`.
+
+## Updating (`mcpctl update`)
+
+```
+mcpctl outdated                        # installed version against the remote or registry; changes nothing
+mcpctl update books                    # or --all; --dry-run prints the plan
+mcpctl rollback books                  # back to the version before the last update
+mcpctl update books --auto-ok          # let unattended runs update it
+mcpctl update --all --auto             # for a timer: only --auto-ok ones, only if the tool list stays the same
+```
+
+- Only upstreams that `add` installed are changed. Entries in config.json and hand-written manifests are reported as unmanaged and left alone.
+- **Updating runs third-party code** as your user. The source and the `--run` and `--install` commands come from the manifest, never from the new files (npm's own install scripts do run). Git submodules follow the URLs the repository records, over https or ssh only (local paths only when the repository is local).
+- A clone with local changes (anything but `node_modules`) or another remote is refused.
+- `update` records the old version, checks out (git) or installs (npm) the new one, installs dependencies, restarts only that upstream's unit, and waits for `initialize` and `tools/list` on loopback. If any step fails, the old version is checked out, reinstalled and restarted. It then prints the commit subjects and the tool diff.
+- New tools stay hidden: `update` never changes the allow list. (An allow pattern such as `get_*` does match new tools; `update` warns when that happens.)
+- It updates in place, so a stdio server's new sessions can use the new files before the health check. With `--auto`, a version that changes the tool list is tried and then taken out again ("HELD"); it was live during the check. Unattended runs do not retry a version that was held, failed or rolled back.
+- If the old version cannot be restored (for example the network is down), fix the cause and run `mcpctl rollback <name>`.
+- An upstream that takes per-user credentials cannot be health checked and is refused.
+
+## Finding what is broken (`mcpctl doctor`)
+
+`mcpctl doctor [<name>|gateway]` prints one line per check (`OK`, `INFO`, `WARN`, `FAIL` with a fix hint) and exits 1 if anything failed. It changes nothing. It checks the gateway unit, its port and sign-in metadata, and that Funnel publishes only 443 to the gateway; for each upstream the unit, `initialize` and `tools/list`, loopback binding, the env file (mode 600, no empty values), tool drift, the gateway route (401 plus metadata) and the time of the last call. It prints no secrets, env values, upstream error bodies, host names or tool arguments.
 
 ## Managing tools (`mcpctl`)
 

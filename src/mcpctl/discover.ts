@@ -32,7 +32,7 @@ export async function listUpstreamTools(upstream: UpstreamConfig): Promise<ToolI
   } catch (e) {
     const err = e as Error & { cause?: { message?: string } };
     const note = upstream.credentials ? " (this upstream takes per-user credentials, which mcpctl does not have)" : "";
-    throw new CliError(`cannot list tools from the upstream: ${err.message}${err.cause?.message ? `: ${err.cause.message}` : ""}${note}`);
+    throw new CliError(`cannot list tools from the upstream: ${err.message}${err.cause?.message ? `: ${err.cause.message}` : ""}${note}`, { cause: e });
   } finally {
     await transport.terminateSession().catch(() => {}); // frees the session in a runner
     await client.close().catch(() => {});

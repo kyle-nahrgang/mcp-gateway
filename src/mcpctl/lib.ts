@@ -50,9 +50,16 @@ export function findUpstream(ctx: Context, name: string): Target {
   const cfg = ctx.config();
   if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw new CliError(`'${name}' is not an upstream name`);
   const file = join(cfg.upstreamsDir!, `${name}.json`);
-  if (existsSync(file)) return { name, file, upstream: parseManifest(basename(file), readFileSync(file, "utf8")).upstream };
+  if (existsSync(file)) return { name, file, upstream: readManifest(file).upstream };
   if (Object.hasOwn(cfg.upstreams, name)) return { name, upstream: cfg.upstreams[name] };
   throw new CliError(`no upstream '${name}' (no manifest in ${cfg.upstreamsDir} and no entry in config.json)`);
+}
+
+/** Read and validate a manifest. A JSON parse error quotes the file, which may hold header secrets: never echo it. */
+export function readManifest(file: string): { upstream: UpstreamConfig; manifest: Manifest } {
+  const text = readFileSync(file, "utf8");
+  try { return { upstream: parseManifest(basename(file), text).upstream, manifest: JSON.parse(text) as Manifest }; }
+  catch (e) { throw new CliError((e as Error).message.replace(/not valid JSON.*/s, "not valid JSON")); }
 }
 
 export function requireManifest(t: Target): string {

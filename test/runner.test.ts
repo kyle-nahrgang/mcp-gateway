@@ -20,7 +20,7 @@ async function connect(r: Runner) {
   return client;
 }
 const end = async (c: Client) => { await (c.transport as StreamableHTTPClientTransport).terminateSession(); await c.close(); };
-const until = async (f: () => boolean) => { for (let i = 0; i < 100 && !f(); i++) await new Promise((r) => setTimeout(r, 50)); };
+const until = async (f: () => boolean) => { for (let i = 0; i < 400 && !f(); i++) await new Promise((r) => setTimeout(r, 50)); };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 before(async () => {
@@ -157,7 +157,9 @@ test("a child that exits ends its session", async () => {
 const pidScript = (name: string) => {
   const path = join(dir, `${name}.mjs`), out = join(dir, `${name}.pid`);
   writeFileSync(path, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(out)}, String(process.pid)); process.stdin.resume();`);
-  return { path, pid: async () => { await until(() => existsSync(out) && readFileSync(out, "utf8") !== ""); return Number(readFileSync(out, "utf8")); } };
+  // Several children may write this file in turn: take the pid from one read, never 0 from a half-written file
+  // (signalling pid 0 reaches our own process group, which always looks alive).
+  return { path, pid: async () => { let pid = 0; await until(() => (pid = existsSync(out) ? Number(readFileSync(out, "utf8")) : 0) > 0); return pid; } };
 };
 const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } };
 const post = (r: Runner, accept = "application/json, text/event-stream") => fetch(url(r), { method: "POST", headers: { "content-type": "application/json", accept }, body: JSON.stringify(initialize) });

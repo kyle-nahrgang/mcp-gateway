@@ -8,14 +8,14 @@ import { join, resolve } from "node:path";
 import type { Config } from "../config.js";
 import { CliError } from "./errors.js";
 
-export interface ExecOptions { cwd?: string; env?: NodeJS.ProcessEnv; capture?: boolean }
+export interface ExecOptions { cwd?: string; env?: NodeJS.ProcessEnv; capture?: boolean; timeoutMs?: number }
 export interface ExecResult { code: number; stdout: string; stderr: string }
 /** Run a program with an argument array. Never through a shell. */
 export type Exec = (cmd: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 
 export const realExec: Exec = (cmd, args, opts = {}) => new Promise((ok, fail) => {
   const out = opts.capture ? "pipe" : "inherit";
-  const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", out, out] });
+  const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", out, out], timeout: opts.timeoutMs });
   let stdout = "", stderr = "";
   child.stdout?.on("data", (c) => (stdout += c));
   child.stderr?.on("data", (c) => (stderr += c));
@@ -36,6 +36,8 @@ export function settings(env: NodeJS.ProcessEnv) {
     systemctl: env.MCPCTL_SYSTEMCTL || "systemctl",
     claude: env.MCPCTL_CLAUDE || "claude",
     npm: env.MCPCTL_NPM || "npm",
+    tailscale: env.MCPCTL_TAILSCALE || "tailscale",
+    gatewayUnit: env.MCPCTL_GATEWAY_UNIT || "mcp-gateway.service",
   };
 }
 

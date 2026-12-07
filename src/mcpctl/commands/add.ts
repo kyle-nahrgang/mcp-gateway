@@ -1,9 +1,9 @@
 import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { parseManifest, upstreamToolAllowed, type UpstreamConfig } from "../../config.js";
-import { listUpstreamTools } from "../discover.js";
+import { fetchOrigin, gitFor, installDeps, resolveRef, updateSubmodules, waitAnswer } from "../install.js";
+import { clearState } from "../managed.js";
 import { clean, CliError, updateManifest, type Context, type Manifest } from "../lib.js";
 import { formatDiff, refreshTools } from "../refresh.js";
 import { checkName, checkPath, checkText, formatSource, gitSource, npmSource, parseSource, readUnit, renderUnit, revokeTokens, splitCommand, unitName, type Service, type Source } from "../service.js";
@@ -108,42 +108,16 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     return;
   }
 
-  const must = async (cmd: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => {
-    const r = await ctx.exec(cmd, args, { cwd, env });
-    if (r.code !== 0) throw new CliError(`'${[cmd, ...args.slice(0, 3)].join(" ")} ...' failed with exit code ${r.code}`);
-  };
-  const git = (...args: string[]) => ctx.exec("git", args, { capture: true, env: { ...process.env, ...ctx.env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file:https:ssh" } });
-  const gitMust = async (...args: string[]) => {
-    const r = await git(...args);
-    if (r.code !== 0) throw new CliError(`git ${args.find((a) => !a.startsWith("-") && a !== dir)} failed: ${clean(r.stderr, 400)}`);
-    return r.stdout.trim();
-  };
-
   mkdirSync(set.appsDir, { recursive: true });
   let port: number, resolved: string[];
   try {
     if (source.kind === "git") {
-      if (!old || !existsSync(dir)) await gitMust("clone", "--quiet", "--", source.url, dir);
-      else {
-        await gitMust("-C", dir, "fetch", "--quiet", "--tags", "--force", "origin");
-        await gitMust("-C", dir, "remote", "set-head", "origin", "--auto");
-      }
-      if (source.ref || old) {
-        const ref = source.ref ?? "HEAD";
-        const remote = await git("-C", dir, "rev-parse", "--verify", "--quiet", `origin/${ref}^{commit}`);
-        const commit = remote.code === 0 ? remote.stdout.trim() : await gitMust("-C", dir, "rev-parse", "--verify", `${ref}^{commit}`);
-        await gitMust("-C", dir, "checkout", "--quiet", "--detach", commit);
-      }
-      if (!install) {
-        const has = (f: string) => existsSync(join(dir, f));
-        if (has("package-lock.json") || has("npm-shrinkwrap.json")) await must(set.npm, ["ci", "--no-audit", "--no-fund"], dir);
-        else if (has("package.json")) await must(set.npm, ["install", "--no-audit", "--no-fund"], dir);
-      }
-    } else {
-      mkdirSync(dir, { recursive: true });
-      await must(set.npm, ["install", "--prefix", dir, "--no-audit", "--no-fund", "--", source.spec], dir);
+      if (!old || !existsSync(dir)) await gitFor(ctx).must("clone", "--quiet", "--", source.url, dir);
+      else await fetchOrigin(ctx, dir);
+      if (source.ref || old) await gitFor(ctx).must("-C", dir, "checkout", "--quiet", "--detach", await resolveRef(ctx, dir, source.ref));
+      await updateSubmodules(ctx, dir, source);
     }
-    for (const [cmd, ...args] of steps) await must(cmd, args, dir);
+    await installDeps(ctx, source, dir, install ? steps : undefined);
     // For an npm package, --run may name one of its programs.
     resolved = [...command];
     const bin = join(dir, "node_modules", ".bin", resolved[0]);
@@ -187,13 +161,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
   await mustSystemctl("restart", unit);
 
   const upstream: UpstreamConfig = parseManifest(`${name}.json`, readFileSync(file, "utf8")).upstream;
-  const deadline = Date.now() + set.startTimeoutMs;
-  let answered = false, why = "";
-  for (;;) {
-    try { await listUpstreamTools(upstream); answered = true; break; } catch (e) { why = (e as Error).message; }
-    if (Date.now() >= deadline || (await systemctl("is-active", unit)).stdout.trim() === "failed") break;
-    await sleep(300);
-  }
+  const { answered, why } = await waitAnswer(ctx, upstream, unit);
   if (listeners(set.procNet, port).some((a) => !isLoopbackAddress(a))) {
     await systemctl("disable", "--now", unit);
     if (!old) {
@@ -218,6 +186,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     } else ctx.out(`WARNING: could not register with Claude Code: ${clean(r.stderr || r.stdout)}`);
   }
 
+  clearState(ctx, name); // `add` chose this version: there is no earlier update to undo
   const report = await refreshTools(ctx, name, { save: true });
   ctx.out("");
   ctx.out(`${old ? "Updated" : "Added"} '${name}': ${unit} is active on 127.0.0.1:${port}.`);

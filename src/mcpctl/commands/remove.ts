@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { clearState } from "../managed.js";
 import { clean, CliError, type Context } from "../lib.js";
 import { checkName, readUnit, revokeTokens, unitName } from "../service.js";
 import { settings } from "../system.js";
@@ -52,6 +53,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     ctx.out(r.code === 0 ? "Removed it from Claude Code." : `WARNING: remove it from Claude Code yourself: claude mcp remove -s user ${name}`);
   }
   rmSync(dir, { recursive: true, force: true });
+  clearState(ctx, name);
   ctx.out(`Deleted ${dir}.`);
   if (values["delete-env"]) { rmSync(envFile, { force: true }); ctx.out(`Deleted ${envFile}.`); }
   else if (existsSync(envFile)) ctx.out(`Kept ${envFile} (--delete-env removes it).`);
