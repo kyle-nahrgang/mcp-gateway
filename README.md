@@ -68,9 +68,10 @@ mcpctl list
 mcpctl remove books                    # keeps the env file; --delete-env removes it
 ```
 
-`add` installs into `~/mcp/<name>` (git: clone, then `npm ci` or `npm install`; npm: `npm install --prefix`), creates `~/.config/<name>/env` (mode 600) if it is missing, picks a free loopback port from 8101 that no manifest or config.json entry claims, writes a hardened user unit `mcp-up-<name>.service` and the manifest, starts the unit, waits for `initialize`, and prints the connector URL. **The new upstream has `tools.allow: []`: nothing is visible until `mcpctl allow`.**
+`add` installs into `~/mcp/<name>` (git: clone, then `npm ci` or `npm install`; npm: `npm install --prefix`), creates `~/.config/<name>/env` (mode 600) if it is missing, picks a free loopback port from 8101 that no manifest or config.json entry claims, writes a user unit `mcp-up-<name>.service` (see Sandboxing) and the manifest, starts the unit, waits for `initialize`, and prints the connector URL. **The new upstream has `tools.allow: []`: nothing is visible until `mcpctl allow`.**
 
 - **Installing runs third-party code** (install scripts and the server) as your user. Only add what you trust. The install itself is not sandboxed.
+- **Sandboxing is not guaranteed.** The units ask for `ProtectSystem=strict` and `ProtectHome=read-only`, but systemd skips these in user units on some systems, without an error (Ubuntu 23.10 and later restrict unprivileged user namespaces). There the server can read and change anything your user can, including this gateway's config and tokens. `mcpctl doctor` warns when a unit has no sandbox.
 - The git URL or package and the `--run` command come only from your command line, never from the downloaded files. Nothing goes through a shell. Never put a secret in `--run`, `--install` or the URL: use the env file.
 - A stdio server (the default) runs behind the runner. With `--http` the command serves streamable HTTP itself: it gets `PORT`, `HOST=127.0.0.1` and the env file, `{port}` in `--run` is replaced, and `--path` changes the URL path from `/mcp`. A server found listening beyond loopback on its port is stopped.
 - `--install "<cmd>"` (repeatable) replaces the default dependency step for git, and runs after it for npm.
@@ -102,7 +103,7 @@ mcpctl update --all --auto             # for a timer: only --auto-ok ones, only 
 
 ## Finding what is broken (`mcpctl doctor`)
 
-`mcpctl doctor [<name>|gateway]` prints one line per check (`OK`, `INFO`, `WARN`, `FAIL` with a fix hint) and exits 1 if anything failed. It changes nothing. It checks the gateway unit, its port and sign-in metadata, and that Funnel publishes only 443 to the gateway; for each upstream the unit, `initialize` and `tools/list`, loopback binding, the env file (mode 600, no empty values), tool drift, the gateway route (401 plus metadata) and the time of the last call. It prints no secrets, env values, upstream error bodies, host names or tool arguments.
+`mcpctl doctor [<name>|gateway]` prints one line per check (`OK`, `INFO`, `WARN`, `FAIL` with a fix hint) and exits 1 if anything failed. It changes nothing. It checks the gateway unit, its port and sign-in metadata, and that Funnel publishes only 443 to the gateway; for each upstream the unit, `initialize` and `tools/list`, loopback binding, whether the unit really got a file system sandbox, the env file (mode 600, no empty values), tool drift, the gateway route (401 plus metadata) and the time of the last call. It prints no secrets, env values, upstream error bodies, host names or tool arguments.
 
 ## Managing tools (`mcpctl`)
 

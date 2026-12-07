@@ -1,6 +1,6 @@
 // Read-only health report. It never prints a value from config.json, a manifest header or an env file, nothing
 // an upstream replied with besides tool names, and nothing from the audit log besides times.
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Config } from "../../config.js";
@@ -47,9 +47,25 @@ const get = (url: string, init: RequestInit = {}) => fetch(url, { ...init, redir
 async function checkUnit(ctx: Context, unit: string, report: Report): Promise<void> {
   try {
     const state = await unitState(ctx, unit);
-    if (state === "active") report("OK", `${unit} is active`);
+    if (state === "active") { report("OK", `${unit} is active`); await checkSandbox(ctx, unit, report); }
     else report("FAIL", `${unit} is ${clean(state, 30) || "unknown"}`, `journalctl --user -u ${unit}; systemctl --user restart ${unit}`);
   } catch (e) { report("FAIL", `cannot ask about ${unit}: ${clean((e as Error).message)}`, "run this in the user's login session"); }
+}
+
+/**
+ * A user unit may ask for ProtectSystem, ProtectHome and the like and have systemd skip them without an error
+ * (Ubuntu's AppArmor limit on unprivileged user namespaces does this). A service that really got them has its
+ * own mount namespace, so one that shares ours did not.
+ */
+async function checkSandbox(ctx: Context, unit: string, report: Report): Promise<void> {
+  const set = settings(ctx.env);
+  try {
+    const r = await ctx.exec(set.systemctl, ["--user", "show", "-p", "MainPID", "--value", unit], { capture: true });
+    const pid = Number(r.stdout.trim());
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const mounts = (who: string) => readlinkSync(join(set.procDir, who, "ns", "mnt"));
+    if (mounts(String(pid)) === mounts("self")) report("WARN", `${unit} has no file system sandbox: it can read and change whatever your user can`, "only run code you trust; see Sandboxing in the README");
+  } catch { /* cannot tell */ }
 }
 
 function checkLoopback(ctx: Context, port: number, report: Report): void {

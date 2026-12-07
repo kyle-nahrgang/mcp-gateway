@@ -33,6 +33,7 @@ export function settings(env: NodeJS.ProcessEnv) {
     ports: { from, to },
     startTimeoutMs: Number(env.MCPCTL_START_TIMEOUT_MS || 60_000),
     procNet: env.MCPCTL_PROC_NET || "/proc/net",
+    procDir: env.MCPCTL_PROC_DIR || "/proc",
     systemctl: env.MCPCTL_SYSTEMCTL || "systemctl",
     claude: env.MCPCTL_CLAUDE || "claude",
     npm: env.MCPCTL_NPM || "npm",

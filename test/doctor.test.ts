@@ -1,7 +1,7 @@
 // doctor against a real gateway app and a fake host (see host.ts): what it reports, what it must not print.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, symlinkSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -62,6 +62,19 @@ test("a healthy host passes, and doctor changes nothing", async () => {
   assert.doesNotMatch(out, /SECRET|ARGUMENT|example\.test|FAIL|WARN/);
   assert.deepEqual(files(), before);
   assert.ok(!existsSync(join(root, "apps", ".mcpctl", "books.json")));
+});
+
+test("it warns when a unit got no file system sandbox", async () => {
+  const ns = (who: string, id: string) => { mkdirSync(join(root, "proc", who, "ns"), { recursive: true }); symlinkSync(`mnt:[${id}]`, join(root, "proc", who, "ns", "mnt")); };
+  ns("self", "1"); ns("11", "1"); ns("22", "2");
+  flags.pids.set("mcp-up-books.service", 11);
+  flags.pids.set("mcp-gateway.service", 22);
+  const { ok, out } = await report();
+  assert.ok(ok, out);
+  assert.match(out, /WARN +books: mcp-up-books\.service has no file system sandbox/);
+  assert.doesNotMatch(out, /gateway\.service has no file system sandbox/);
+  flags.pids.clear();
+  for (const who of ["self", "11", "22"]) rmSync(join(root, "proc", who), { recursive: true });
 });
 
 test("it says which upstream is broken and why, without printing secrets or replies", async () => {

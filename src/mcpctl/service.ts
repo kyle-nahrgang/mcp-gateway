@@ -98,7 +98,7 @@ const quote = (s: string) => `"${specifiers(s.replaceAll("\\", () => "\\\\").rep
 const execArg = (s: string) => quote(s).replaceAll("$", () => "$$"); // ExecStart also expands variables
 const marker = (name: string) => `# mcpctl-managed: ${name}`;
 
-/** A user unit with the same hardening as the hand-written ones in deploy/. */
+/** A user unit asking for the same hardening as the ones in deploy/ (which some systems skip: see doctor). */
 export function renderUnit(s: Service): string {
   checkName(s.name);
   checkPath(s.dir, "the install directory");

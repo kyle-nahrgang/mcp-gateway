@@ -64,6 +64,7 @@ export function makeHost(prefix: string) {
     loose: (_dir: string): boolean => false,
     funnel: "{}",
     units: new Map<string, string>(),
+    pids: new Map<string, number>(),
     npm: { latest: "1.0.0", broken: [] as string[] },
   };
   mkdirSync(join(root, "proc"));
@@ -73,7 +74,7 @@ export function makeHost(prefix: string) {
   const env: NodeJS.ProcessEnv = {
     GATEWAY_CONFIG: join(root, "config.json"), HOME: join(root, "home"), PATH: process.env.PATH,
     MCPCTL_APPS_DIR: join(root, "apps"), MCPCTL_UNIT_DIR: join(root, "units"), MCPCTL_ENV_DIR: join(root, "envs"),
-    MCPCTL_PROC_NET: join(root, "proc"), MCPCTL_START_TIMEOUT_MS: "40000",
+    MCPCTL_PROC_NET: join(root, "proc"), MCPCTL_PROC_DIR: join(root, "proc"), MCPCTL_START_TIMEOUT_MS: "40000",
   };
 
   async function stop(unit: string) {
@@ -93,6 +94,7 @@ export function makeHost(prefix: string) {
       const state = flags.units.get(unit) ?? (!c ? "inactive" : c.exitCode === null && c.signalCode === null ? "active" : "failed");
       return { ...ok, code: state === "active" ? 0 : 3, stdout: `${state}\n` };
     }
+    if (verb === "show") return { ...ok, stdout: `${flags.pids.get(unit) ?? 0}\n` };
     if (verb === "disable" || verb === "stop") await stop(unit);
     if (verb === "restart") {
       await stop(unit);
