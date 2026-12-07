@@ -15,8 +15,10 @@ export interface RunnerOptions {
   port: number;
   /** Path to a KEY=VALUE file passed to the child as environment. Read again for every new session. Keep it mode 600. */
   envFile?: string;
-  /** A session with no traffic for this long is closed and its child stopped. Default 30 minutes. */
+  /** A session with nothing in flight and no traffic for this long is closed and its child stopped. Default 30 minutes. */
   idleMs?: number;
+  /** A request the child has not answered after this long ends its session. Default 60 minutes. */
+  requestMs?: number;
   /** New sessions are refused (503) beyond this many live children. Default 8. */
   maxSessions?: number;
   /** Where one-line status messages go (never environment values). Default: stderr. */
@@ -43,7 +45,7 @@ export function parseEnvFile(text: string): Record<string, string> {
   return v;
 }
 
-interface Session { id?: string; dead?: boolean; transport: StreamableHTTPServerTransport; child: StdioClientTransport; last: number; pending: Set<string | number> }
+interface Session { id?: string; transport: StreamableHTTPServerTransport; child: StdioClientTransport; last: number; pending: Map<string | number, number> }
 
 const MAX_BODY = 4 * 1024 * 1024;
 const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
@@ -60,6 +62,7 @@ const rpcError = (res: http.ServerResponse, status: number, code: number, messag
 export async function startRunner(opts: RunnerOptions): Promise<Runner> {
   const log = opts.log ?? ((l: string) => console.error(l));
   const idleMs = opts.idleMs ?? 30 * 60_000;
+  const requestMs = opts.requestMs ?? 60 * 60_000;
   const maxSessions = opts.maxSessions ?? 8;
   const sessions = new Map<string, Session>();
 
@@ -80,20 +83,19 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
   const live = new Set<Session>();
   const stopping = new Set<Promise<void>>();
 
-  const drop = (s: Session) => {
+  const drop = (s: Session, why = "The MCP session ended") => {
     if (!live.delete(s)) return;
+    // Answer what is still owed: a stream closed without a reply leaves the caller waiting for its own timeout.
+    for (const id of s.pending.keys()) s.transport.send({ jsonrpc: "2.0", id, error: { code: -32603, message: why } }).catch(() => {});
+    s.pending.clear();
     if (s.id) sessions.delete(s.id);
     const done: Promise<void> = s.child.close().catch(() => {}).finally(() => stopping.delete(done));
     stopping.add(done);
     s.transport.close().catch(() => {});
   };
 
-  // The child is gone: answer what it owed so callers fail fast instead of waiting for a timeout.
-  const fail = (s: Session) => {
-    s.dead = true;
-    const owed = [...s.pending]; s.pending.clear();
-    Promise.all(owed.map((id) => s.transport.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "The MCP process exited" } }).catch(() => {}))).finally(() => drop(s));
-  };
+  // If the child exits before the first message, this closes the transport, which then refuses the request itself.
+  const fail = (s: Session) => drop(s, "The MCP process exited");
 
   async function createSession(): Promise<Session> {
     const child = new StdioClientTransport({ command: opts.command, args: opts.args ?? [], cwd: opts.cwd, env: childEnv(), stderr: "inherit" });
@@ -101,16 +103,17 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => { s.id = id; sessions.set(id, s); },
     });
-    const s: Session = { transport, child, last: Date.now(), pending: new Set() };
+    const s: Session = { transport, child, last: Date.now(), pending: new Map() };
     live.add(s); // before the first await, so concurrent initializes cannot pass the cap together
     // Pass JSON-RPC messages through untouched in both directions; ids are the caller's own.
     transport.onmessage = (m: JSONRPCMessage) => {
-      if ("method" in m && "id" in m && m.id !== undefined) s.pending.add(m.id);
-      // The child can exit before the first message reaches it; its close event has then already passed.
-      if (s.dead) { fail(s); return; }
+      if ("method" in m && "id" in m && m.id !== undefined) s.pending.set(m.id, Date.now());
+      // A cancelled request gets no reply.
+      else if ("method" in m && m.method === "notifications/cancelled") s.pending.delete((m.params as { requestId: string | number }).requestId);
       child.send(m).catch((e) => { log(`runner: child write failed: ${e.message}`); fail(s); });
     };
     child.onmessage = (m: JSONRPCMessage) => {
+      s.last = Date.now();
       if (!("method" in m) && "id" in m) s.pending.delete(m.id as string | number);
       transport.send(m).catch(() => {});
     };
@@ -156,7 +159,14 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
     } catch (e) { log(`runner: request failed: ${(e as Error).message}`); rpcError(res, 500, -32603, "Internal error"); }
   });
 
-  const reaper = setInterval(() => { for (const s of sessions.values()) if (Date.now() - s.last > idleMs) drop(s); }, Math.min(60_000, Math.max(50, idleMs / 4)));
+  // A session waiting on its child is not idle, however long ago the caller last spoke (a slow start, a long tool call).
+  const reaper = setInterval(() => {
+    const now = Date.now();
+    for (const s of sessions.values()) {
+      if (s.pending.size) { if (now - Math.min(...s.pending.values()) > requestMs) drop(s, "The MCP process did not answer in time"); }
+      else if (now - s.last > idleMs) drop(s);
+    }
+  }, Math.min(60_000, Math.max(50, Math.min(idleMs, requestMs) / 4)));
   reaper.unref();
 
   await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(opts.port, "127.0.0.1", ok); });

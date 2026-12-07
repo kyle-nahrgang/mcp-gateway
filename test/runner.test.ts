@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import http from "node:http";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -93,15 +94,38 @@ test("session cap returns 503 and healthz works", async () => {
 });
 
 test("idle sessions are reaped and their child stopped", async () => {
-  const r = await startRunner({ command: process.execPath, args: [script], cwd: process.cwd(), port: 0, idleMs: 200, log: () => {} });
-  const c = await connect(r);
-  const pid = JSON.parse(text(await c.callTool({ name: "whoami", arguments: {} }))).pid;
-  await until(() => r.sessions() === 0);
-  assert.equal(r.sessions(), 0);
-  await until(() => !alive(pid));
-  assert.equal(alive(pid), false);
-  await c.close();
-  await r.close();
+  // Long enough that a loaded machine does not go idle between two calls of this test.
+  const r = await startRunner({ command: process.execPath, args: [script], cwd: process.cwd(), port: 0, idleMs: 1500, log: () => {} });
+  try {
+    const c = await connect(r);
+    const pid = JSON.parse(text(await c.callTool({ name: "whoami", arguments: {} }))).pid;
+    await until(() => r.sessions() === 0);
+    assert.equal(r.sessions(), 0);
+    await until(() => !alive(pid));
+    assert.equal(alive(pid), false);
+    await c.close();
+  } finally { await r.close(); }
+});
+
+test("a session is not idle while its child still owes a reply (slow start)", async () => {
+  const slow = `await new Promise((r) => setTimeout(r, 700)); await import(${JSON.stringify(pathToFileURL(script).href)});`;
+  const r = await startRunner({ command: process.execPath, args: ["--input-type=module", "-e", slow], cwd: process.cwd(), port: 0, idleMs: 100, log: () => {} });
+  try {
+    const c = new Client({ name: "t", version: "1" });
+    await c.connect(new StreamableHTTPClientTransport(url(r)), { timeout: 10_000 });
+    await c.close();
+  } finally { await r.close(); }
+});
+
+test("a child that never answers gets its caller an error, not silence", async () => {
+  const child = pidScript("mute");
+  const r = await startRunner({ command: process.execPath, args: [child.path], port: 0, requestMs: 300, log: () => {} });
+  try {
+    const body = await (await post(r)).text();
+    assert.match(body, /did not answer in time/);
+    await until(() => r.sessions() === 0);
+    assert.equal(r.sessions(), 0);
+  } finally { await r.close(); }
 });
 
 test("a command that cannot start gives a clean 502 and the runner keeps serving", async () => {
