@@ -76,9 +76,9 @@ export function parseConfig(raw: unknown): Config {
   };
 }
 
-/** Fields a manifest may carry that nothing reads yet; the management CLI will fill them in. */
+/** Fields the management CLI writes and reads; the gateway only checks their type. */
 const RESERVED = { source: "string", run: "string", port: "number", envFile: "string", unit: "string" } as const;
-const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "credentials", "snapshot", "approved", ...Object.keys(RESERVED)]);
+const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "credentials", "snapshot", "approved", "http", "install", ...Object.keys(RESERVED)]);
 
 /**
  * Check one upstream (from config.json or from a manifest) and throw an Error whose message starts with `where`
@@ -122,6 +122,8 @@ export function validateUpstream(name: string, raw: unknown, where: string, stri
     }
   }
   if (strict) for (const [k, type] of Object.entries(RESERVED)) if (u[k] !== undefined && typeof u[k] !== type) fail(`${k} must be a ${type}`);
+  if (strict && u.http !== undefined && typeof u.http !== "boolean") fail("http must be true or false");
+  if (strict && u.install !== undefined && !strings(u.install)) fail("install must be a list of strings");
   return { url: u.url as string, title: u.title as string | undefined, tools: u.tools as ToolPolicy | undefined, headers: u.headers as Record<string, string> | undefined, credentials: u.credentials as UpstreamConfig["credentials"], snapshot: u.snapshot as UpstreamConfig["snapshot"], approved: u.approved as UpstreamConfig["approved"] };
 }
 

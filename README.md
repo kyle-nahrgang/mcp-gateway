@@ -32,7 +32,7 @@ An upstream can ask for its own credentials (see `anylist` in `config.example.js
 5. Publish **only after the tests pass and the config is in place**: `sudo tailscale funnel --bg --https=443 http://127.0.0.1:8092`. Check with `tailscale funnel status`. Turn off with `sudo tailscale funnel --https=443 off`.
 6. claude.ai → Settings → Connectors → Add custom connector → `https://HOST/life-timeline/mcp`. Sign in with Google once.
 
-Add another MCP: drop a manifest in `upstreams.d/` (below), then add its URL as a new connector. No restart. Never put a shell or filesystem MCP behind it.
+Add another MCP with `mcpctl add` (below), or drop a manifest in `upstreams.d/`, then add its URL as a new connector. No restart. Never put a shell or filesystem MCP behind it.
 
 ## Upstream manifests (`upstreams.d/`)
 
@@ -51,13 +51,35 @@ One file per upstream, `upstreams.d/<name>.json`, in the directory named by `ups
 - `url` (required): loopback or tailnet only, http or https; anything else is refused.
 - `title`, `tools` (`allow` / `deny`, same rules as above), `headers`, `credentials`: exactly as in the `upstreams` block of config.json.
 - `name` (optional): if present it must equal the file name.
-- Reserved for the management tooling, validated but not used by the gateway yet: `source`, `run`, `port`, `envFile`, `unit`.
+- Written and read by `mcpctl add`, type-checked and otherwise ignored by the gateway: `source`, `run`, `port`, `envFile`, `unit`, `http`, `install`.
 - `snapshot`, `approved` and `tools.strict`: tool review state, see [Managing tools](#managing-tools-mcpctl).
 - Unknown fields are an error, so a typo such as `tool` can never silently drop a policy.
 
 The gateway watches the directory and reloads on its own (a short delay, no restart). Adding a file publishes the connector; editing it changes the policy for existing sign-ins at once; deleting it removes the connector and deletes every token, refresh token and stored credential bound to it, even if the same name is added again later. Other connectors' sessions and tokens are never touched. A file that fails validation is logged with its name and the reason and ignored: the last good version stays in force (a file that was never valid adds nothing). Reloads are recorded in the audit log by upstream name only.
 
 The `upstreams` block in config.json keeps working. If a manifest and a config.json entry share a name, the manifest wins and the gateway logs it; deleting the manifest brings the config.json entry back.
+
+## Adding and removing upstreams (`mcpctl add`)
+
+```
+mcpctl add books --git https://github.com/example/books-mcp --run "node src/server.js" --env-key BOOKS_TOKEN
+mcpctl add web --npm some-mcp@1 --run "some-mcp --port {port}" --http
+mcpctl list
+mcpctl remove books                    # keeps the env file; --delete-env removes it
+```
+
+`add` installs into `~/mcp/<name>` (git: clone, then `npm ci` or `npm install`; npm: `npm install --prefix`), creates `~/.config/<name>/env` (mode 600) if it is missing, picks a free loopback port from 8101 that no manifest or config.json entry claims, writes a hardened user unit `mcp-up-<name>.service` and the manifest, starts the unit, waits for `initialize`, and prints the connector URL. **The new upstream has `tools.allow: []`: nothing is visible until `mcpctl allow`.**
+
+- **Installing runs third-party code** (install scripts and the server) as your user. Only add what you trust. The install itself is not sandboxed.
+- The git URL or package and the `--run` command come only from your command line, never from the downloaded files. Nothing goes through a shell. Never put a secret in `--run`, `--install` or the URL: use the env file.
+- A stdio server (the default) runs behind the runner. With `--http` the command serves streamable HTTP itself: it gets `PORT`, `HOST=127.0.0.1` and the env file, `{port}` in `--run` is replaced, and `--path` changes the URL path from `/mcp`. A server found listening beyond loopback on its port is stopped.
+- `--install "<cmd>"` (repeatable) replaces the default dependency step for git, and runs after it for npm.
+- Running `add` again for the same name updates it (flags you leave out are kept), restarts it and prints the tool diff. Port, tool policy and env file stay. There is no rollback yet.
+- `--claude` also registers the loopback URL with Claude Code on this host (`claude mcp add -s user`). Local use is not filtered by the gateway's policy.
+- `remove` deletes the manifest (the gateway unpublishes it and its sign-ins are revoked), the unit and `~/mcp/<name>`. It only touches what `add` created.
+- `--dry-run` on `add` and `remove` prints the plan and changes nothing.
+- A gateway older than this rejects manifests that use `http` or `install`: update and restart it first.
+- Directories and programs can be redirected with `MCPCTL_APPS_DIR`, `MCPCTL_UNIT_DIR`, `MCPCTL_ENV_DIR`, `MCPCTL_PORTS` (`from-to`), `MCPCTL_SYSTEMCTL`, `MCPCTL_NPM`, `MCPCTL_CLAUDE`.
 
 ## Managing tools (`mcpctl`)
 

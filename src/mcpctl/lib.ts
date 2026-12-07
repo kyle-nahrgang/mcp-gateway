@@ -2,21 +2,26 @@ import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, re
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { loadConfig, parseManifest, type Config, type UpstreamConfig } from "../config.js";
+import { CliError } from "./errors.js";
+import { realExec, type Exec } from "./system.js";
 
-export class CliError extends Error {}
+export { CliError };
 
 export interface Context {
   configPath: string;
+  /** Where mcpctl's own settings come from (see system.ts), and how it runs programs. */
+  env: NodeJS.ProcessEnv;
+  exec: Exec;
   config(): Config;
   out(line: string): void;
 }
 export interface Command { usage: string; run(argv: string[], ctx: Context): Promise<void> }
 
-export function createContext(env: NodeJS.ProcessEnv = process.env, out: (line: string) => void = (l) => console.log(l)): Context {
+export function createContext(env: NodeJS.ProcessEnv = process.env, out: (line: string) => void = (l) => console.log(l), exec: Exec = realExec): Context {
   const configPath = env.GATEWAY_CONFIG || join(homedir(), ".config", "mcp-gateway", "config.json");
   let cached: Config | undefined;
   return {
-    configPath, out,
+    configPath, out, env, exec,
     config() {
       try { return (cached ??= loadConfig(configPath)); }
       catch (e) {
