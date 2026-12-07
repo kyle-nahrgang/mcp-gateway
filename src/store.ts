@@ -79,5 +79,13 @@ export class Store {
     return r ? JSON.parse(r.json) : undefined;
   }
   deleteToken(token: string) { this.db.prepare("DELETE FROM tokens WHERE hash=?").run(sha256(token)); }
+  /** An upstream was removed: end every sign-in that could reach it, and delete the credentials stored for them. */
+  revokeResource(resource: string) {
+    const creds = this.db.prepare("SELECT DISTINCT json_extract(json,'$.credId') AS c FROM tokens WHERE json_extract(json,'$.resource') = ? AND json_extract(json,'$.credId') IS NOT NULL").all(resource) as { c: string }[];
+    this.db.prepare("DELETE FROM tokens WHERE json_extract(json,'$.resource') = ?").run(resource);
+    this.db.prepare("DELETE FROM codes WHERE json_extract(json,'$.resource') = ?").run(resource);
+    this.db.prepare("DELETE FROM pending WHERE json_extract(json,'$.resource') = ?").run(resource);
+    for (const { c } of creds) this.db.prepare("DELETE FROM secrets WHERE id=?").run(c);
+  }
   revokeClient(clientId: string) { this.db.prepare("DELETE FROM tokens WHERE client_id=?").run(clientId); }
 }

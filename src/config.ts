@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 export interface ToolPolicy {
   /** If set, only these tools are visible and callable. A trailing * matches a prefix. */
@@ -34,7 +35,10 @@ export interface Config {
   allowedRedirectUris: string[];
   accessTokenTtlSec: number;
   refreshTokenTtlSec: number;
+  /** Inline upstreams. Still supported; a manifest in `upstreamsDir` with the same name replaces the entry. */
   upstreams: Record<string, UpstreamConfig>;
+  /** Directory of `<name>.json` manifests, watched and hot-reloaded. Default: `upstreams.d` next to config.json. */
+  upstreamsDir?: string;
 }
 
 export const DEFAULT_REDIRECTS = ["https://claude.ai/api/mcp/auth_callback"];
@@ -49,14 +53,8 @@ export function parseConfig(raw: unknown): Config {
   if (!c.allowedEmails?.length) fail("allowedEmails must list at least one account");
   if (!c.dataDir) fail("dataDir is required");
   const upstreams = c.upstreams ?? {};
-  if (!Object.keys(upstreams).length) fail("at least one upstream is required");
-  for (const [name, u] of Object.entries(upstreams)) {
-    if (!NAME.test(name)) fail(`upstream name '${name}' must be lowercase letters, digits and dashes`);
-    const url = new URL(u.url);
-    for (const f of u.credentials?.fields ?? []) if (!/^[a-z][a-z0-9_]{0,30}$/.test(f.name)) fail(`upstream '${name}': credential field '${f.name}' must be lowercase letters, digits and underscores`);
-    if (u.credentials && !u.credentials.fields?.length) fail(`upstream '${name}': credentials needs at least one field`);
-    if (!isLocalHost(url.hostname)) fail(`upstream '${name}' must be a loopback or tailnet address, not ${url.hostname}`);
-  }
+  for (const [name, u] of Object.entries(upstreams)) validateUpstream(name, u, `config: upstream '${name}'`);
+  if (c.upstreamsDir !== undefined && (typeof c.upstreamsDir !== "string" || !c.upstreamsDir)) fail("upstreamsDir must be a path");
   return {
     publicUrl: c.publicUrl!,
     port: c.port ?? 8092,
@@ -68,7 +66,62 @@ export function parseConfig(raw: unknown): Config {
     accessTokenTtlSec: c.accessTokenTtlSec ?? 3600,
     refreshTokenTtlSec: c.refreshTokenTtlSec ?? 60 * 60 * 24 * 30,
     upstreams,
+    upstreamsDir: c.upstreamsDir,
   };
+}
+
+/** Fields a manifest may carry that nothing reads yet; the management CLI will fill them in. */
+const RESERVED = { source: "string", run: "string", port: "number", envFile: "string", unit: "string" } as const;
+const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "credentials", ...Object.keys(RESERVED)]);
+
+/**
+ * Check one upstream (from config.json or from a manifest) and throw an Error whose message starts with `where`
+ * and names the field. The loopback/tailnet guard lives here, so every way of defining an upstream goes through it.
+ */
+export function validateUpstream(name: string, raw: unknown, where: string, strict = false): UpstreamConfig {
+  const fail = (m: string): never => { throw new Error(`${where}: ${m}`); };
+  if (!NAME.test(name)) fail(`name '${name}' must be lowercase letters, digits and dashes`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("must be a JSON object");
+  const u = raw as Record<string, unknown>;
+  if (strict) for (const k of Object.keys(u)) if (!MANIFEST_FIELDS.has(k)) fail(`unknown field '${k}'`);
+  if (typeof u.url !== "string" || !u.url) fail("url is required");
+  let url: URL;
+  try { url = new URL(u.url as string); } catch { return fail("url is not a valid URL"); }
+  if (url.protocol !== "http:" && url.protocol !== "https:") fail("url must be http or https");
+  if (!isLocalHost(url.hostname)) fail(`url must be a loopback or tailnet address, not ${url.hostname}`);
+  if (u.title !== undefined && typeof u.title !== "string") fail("title must be a string");
+  const strings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (u.tools !== undefined) {
+    const t = u.tools as Record<string, unknown>;
+    if (!t || typeof t !== "object" || Array.isArray(t)) fail("tools must be an object with allow and/or deny");
+    for (const k of Object.keys(t)) if (k !== "allow" && k !== "deny") fail(`tools has unknown field '${k}'`);
+    for (const k of ["allow", "deny"]) if (t[k] !== undefined && !strings(t[k])) fail(`tools.${k} must be a list of strings`);
+  }
+  if (u.headers !== undefined) {
+    const h = u.headers as Record<string, unknown>;
+    if (!h || typeof h !== "object" || Array.isArray(h) || !Object.values(h).every((v) => typeof v === "string")) fail("headers must map names to strings");
+  }
+  if (u.credentials !== undefined) {
+    const c = u.credentials as { title?: unknown; fields?: unknown };
+    if (!c || typeof c !== "object" || typeof c.title !== "string") fail("credentials.title is required");
+    if (!Array.isArray(c.fields) || !c.fields.length) fail("credentials needs at least one field");
+    for (const f of c.fields as { name?: unknown; label?: unknown }[]) {
+      if (typeof f?.name !== "string" || !/^[a-z][a-z0-9_]{0,30}$/.test(f.name)) fail(`credential field '${String(f?.name)}' must be lowercase letters, digits and underscores`);
+      if (typeof f.label !== "string") fail(`credential field '${f.name}' needs a label`);
+    }
+  }
+  if (strict) for (const [k, type] of Object.entries(RESERVED)) if (u[k] !== undefined && typeof u[k] !== type) fail(`${k} must be a ${type}`);
+  return { url: u.url as string, title: u.title as string | undefined, tools: u.tools as ToolPolicy | undefined, headers: u.headers as Record<string, string> | undefined, credentials: u.credentials as UpstreamConfig["credentials"] };
+}
+
+/** Parse a manifest file's text. The name comes from the file name; a `name` field, if present, must agree. */
+export function parseManifest(file: string, text: string): { name: string; upstream: UpstreamConfig } {
+  const name = file.replace(/\.json$/, "");
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch (e) { throw new Error(`${file}: not valid JSON (${e instanceof Error ? e.message : "parse error"})`); }
+  const declared = (raw as { name?: unknown } | null)?.name;
+  if (declared !== undefined && declared !== name) throw new Error(`${file}: name '${String(declared)}' must match the file name '${name}'`);
+  return { name, upstream: validateUpstream(name, raw, file, true) };
 }
 
 export function isLocalHost(h: string): boolean {
@@ -76,7 +129,9 @@ export function isLocalHost(h: string): boolean {
 }
 
 export function loadConfig(path: string): Config {
-  return parseConfig(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = parseConfig(JSON.parse(readFileSync(path, "utf8")));
+  cfg.upstreamsDir = resolve(dirname(path), cfg.upstreamsDir ?? "upstreams.d");
+  return cfg;
 }
 
 export function toolAllowed(policy: ToolPolicy | undefined, tool: string): boolean {

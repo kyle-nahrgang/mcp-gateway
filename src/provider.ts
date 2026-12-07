@@ -5,6 +5,7 @@ import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextproto
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { InvalidClientMetadataError, InvalidGrantError, InvalidTargetError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { Config } from "./config.js";
+import { Registry } from "./registry.js";
 import { Store, randomToken, type Pending } from "./store.js";
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -12,11 +13,11 @@ const GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
 
 export class GatewayProvider implements OAuthServerProvider {
-  constructor(private cfg: Config, public store: Store, private audit: (e: Record<string, unknown>) => void) {}
+  constructor(private cfg: Config, public store: Store, private audit: (e: Record<string, unknown>) => void, public registry: Registry = new Registry(cfg.upstreams)) {}
 
   /** Resource URL for an upstream: this is also the connector URL entered in claude.ai. */
   resourceUrl(name: string) { return `${this.cfg.publicUrl}/${name}/mcp`; }
-  private knownResources() { return new Set(Object.keys(this.cfg.upstreams).map((n) => this.resourceUrl(n))); }
+  private knownResources() { return new Set(this.registry.names().map((n) => this.resourceUrl(n))); }
 
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
@@ -77,7 +78,7 @@ export class GatewayProvider implements OAuthServerProvider {
   };
 
   private upstreamFor(resource: string) {
-    for (const [n, u] of Object.entries(this.cfg.upstreams)) if (this.resourceUrl(n) === resource) return u;
+    for (const [n, u] of this.registry.entries()) if (this.resourceUrl(n) === resource) return u;
   }
   private page(res: Response, html: string, status = 200) {
     res.status(status).set({ "cache-control": "no-store", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" }).type("html").send(html);
@@ -126,7 +127,7 @@ export class GatewayProvider implements OAuthServerProvider {
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     const t = this.store.getToken(refreshToken, "refresh");
-    if (!t || t.clientId !== client.client_id) throw new InvalidGrantError("invalid or expired refresh token");
+    if (!t || t.clientId !== client.client_id || !this.knownResources().has(t.resource)) throw new InvalidGrantError("invalid or expired refresh token");
     if (resource && resource.href !== t.resource) throw new InvalidTargetError("resource mismatch");
     this.store.deleteToken(refreshToken); // rotate: the old refresh token dies here
     return this.issue(client.client_id, scopes?.length ? scopes.filter((s) => t.scopes.includes(s)) : t.scopes, t.resource, t.email, t.credId);
@@ -134,7 +135,7 @@ export class GatewayProvider implements OAuthServerProvider {
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const t = this.store.getToken(token, "access");
-    if (!t) throw new InvalidTokenError("invalid or expired token");
+    if (!t || !this.knownResources().has(t.resource)) throw new InvalidTokenError("invalid or expired token"); // a removed upstream ends its tokens at once
     return { token, clientId: t.clientId, scopes: t.scopes, expiresAt: t.expiresAt, resource: new URL(t.resource), extra: { email: t.email, credId: t.credId } };
   }
 
