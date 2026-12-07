@@ -106,6 +106,22 @@ test("editing the tool policy takes effect for existing tokens, and other connec
   assert.equal((await fetch(`${base}/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", client_id: inline.client.client_id, refresh_token: inline.refresh_token }) })).status, 200);
 });
 
+test("strict mode is enforced by the gateway: changed or unreviewed tools are hidden and refused", async () => {
+  const t = await token("books");
+  manifest("books", { url: upUrl, tools: { allow: ["*"], strict: true }, snapshot: { search: "a", add_candidate: "b2" }, approved: { search: "a", add_candidate: "b1" } });
+  reload();
+  assert.deepEqual(await tools("books", t.access_token), ["search"]);
+  for (const name of ["add_candidate", "confirm_event"]) {
+    const call = (await (await rpc("books", t.access_token, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name } })).json()) as { error?: { message: string } };
+    assert.match(call.error!.message, /not available/);
+  }
+  manifest("books", { url: upUrl, tools: { allow: ["*"] }, snapshot: { search: "a", add_candidate: "b2" }, approved: { search: "a", add_candidate: "b1" } });
+  reload();
+  assert.deepEqual(await tools("books", t.access_token), ["search", "add_candidate", "confirm_event"]); // flagged only
+  manifest("books", { title: "Books", url: upUrl, tools: { allow: ["search"] } });
+  reload();
+});
+
 test("an unchanged reload changes nothing", () => {
   const r = reload();
   assert.deepEqual([r.added, r.changed, r.removed, r.errors], [[], [], [], []]);

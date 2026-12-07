@@ -52,11 +52,32 @@ One file per upstream, `upstreams.d/<name>.json`, in the directory named by `ups
 - `title`, `tools` (`allow` / `deny`, same rules as above), `headers`, `credentials`: exactly as in the `upstreams` block of config.json.
 - `name` (optional): if present it must equal the file name.
 - Reserved for the management tooling, validated but not used by the gateway yet: `source`, `run`, `port`, `envFile`, `unit`.
+- `snapshot`, `approved` and `tools.strict`: tool review state, see [Managing tools](#managing-tools-mcpctl).
 - Unknown fields are an error, so a typo such as `tool` can never silently drop a policy.
 
 The gateway watches the directory and reloads on its own (a short delay, no restart). Adding a file publishes the connector; editing it changes the policy for existing sign-ins at once; deleting it removes the connector and deletes every token, refresh token and stored credential bound to it, even if the same name is added again later. Other connectors' sessions and tokens are never touched. A file that fails validation is logged with its name and the reason and ignored: the last good version stays in force (a file that was never valid adds nothing). Reloads are recorded in the audit log by upstream name only.
 
 The `upstreams` block in config.json keeps working. If a manifest and a config.json entry share a name, the manifest wins and the gateway logs it; deleting the manifest brings the config.json entry back.
+
+## Managing tools (`mcpctl`)
+
+`mcpctl` is a command line tool on the gateway host. It serves nothing: no HTTP endpoint, no MCP tool. It finds the manifest directory through the same config as the gateway (`GATEWAY_CONFIG`, default `~/.config/mcp-gateway/config.json`). After `npm ci && npm run build`, run `node dist/src/mcpctl.js` (or `npm link` to get `mcpctl`).
+
+```
+mcpctl tools books                     # allowed or HIDDEN, description, hints, and what changed
+mcpctl allow books search 'get_*'      # make visible and mark reviewed
+mcpctl allow books --allow-readonly    # every tool the upstream marks readOnlyHint (printed for you to check)
+mcpctl deny books delete_book          # hide and block; works while the upstream is down
+mcpctl allow books --strict            # also hide anything unreviewed or changed (--no-strict undoes it)
+```
+
+- The manifest keeps `snapshot` (tool name to a hash of its title, description, schemas and hints, as last listed) and `approved` (the hash at the time you allowed it). `tools` and `allow` ask the upstream directly and refresh the snapshot, reporting added, removed and changed tools. `tools --no-save` writes nothing.
+- With an allow list, a new tool stays hidden until allowed. Without one, every tool not denied is visible (`tools` warns). A prefix such as `get_*` also covers future tools that match it.
+- A tool that changed after you allowed it is flagged for review but keeps working. With `tools.strict`, it is hidden until you `allow` it again, and so is any tool never reviewed through `mcpctl`.
+- The gateway compares stored hashes; it does not hash live `tools/list` replies. Strict mode therefore notices a change when the snapshot is next refreshed, so run `mcpctl tools <name>` after updating an upstream.
+- Only manifests are edited (atomically, keeping the file mode). Upstreams inline in config.json can be listed, not changed.
+- `mcpctl` does not have per-user credentials, so an upstream that needs them to list its tools cannot be inspected.
+- A gateway older than `mcpctl` rejects manifests with these fields and keeps the last good version: update and restart the gateway first.
 
 ## Running a stdio-only MCP (`runner`)
 

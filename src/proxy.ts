@@ -2,7 +2,7 @@ import express, { type Request, type Response, type Router } from "express";
 import { Readable } from "node:stream";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import type { OAuthTokenVerifier } from "@modelcontextprotocol/sdk/server/auth/provider.js";
-import { toolAllowed, type UpstreamConfig } from "./config.js";
+import { upstreamToolAllowed, type UpstreamConfig } from "./config.js";
 
 type Msg = { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string }; result?: { tools?: { name: string }[] } };
 const FORWARD_REQ = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
@@ -28,7 +28,7 @@ export function filterToolList(body: string, contentType: string, ids: Set<unkno
 export function upstreamRouter(d: ProxyDeps): Router {
   const r = express.Router();
   const doFetch = d.fetchImpl ?? fetch;
-  const allowed = (t: string) => toolAllowed(d.upstream.tools, t);
+  const allowed = (t: string) => upstreamToolAllowed(d.upstream, t);
   const windowHits = new Map<string, number[]>();
   const limited = (who: string) => { const t = Date.now(), hits = (windowHits.get(who) ?? []).filter((x) => t - x < 60_000); hits.push(t); windowHits.set(who, hits); return hits.length > 240; };
 

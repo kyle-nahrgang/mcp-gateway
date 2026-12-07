@@ -4,6 +4,9 @@
   "private": true,
   "description": "OAuth gateway that publishes selected local MCP servers to claude.ai",
   "type": "module",
+  "bin": {
+    "mcpctl": "dist/src/mcpctl.js"
+  },
   "engines": {
     "node": ">=22.13"
   },

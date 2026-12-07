@@ -6,6 +6,8 @@ export interface ToolPolicy {
   allow?: string[];
   /** These tools are hidden and blocked. A trailing * matches a prefix. Deny wins over allow. */
   deny?: string[];
+  /** Manifests only: also hide every tool that was never reviewed or changed since (see `approved`). */
+  strict?: boolean;
 }
 
 export interface UpstreamConfig {
@@ -21,6 +23,10 @@ export interface UpstreamConfig {
    * in the x-upstream-credentials header (base64url JSON of field name -> value).
    */
   credentials?: { title: string; help?: string; fields: { name: string; label: string; secret?: boolean }[] };
+  /** Manifests only, written by mcpctl. Tool name -> definition hash, as last listed by the upstream. */
+  snapshot?: Record<string, string>;
+  /** Manifests only, written by mcpctl. Tool name -> definition hash at the time it was allowed. */
+  approved?: Record<string, string>;
 }
 
 export interface Config {
@@ -72,7 +78,7 @@ export function parseConfig(raw: unknown): Config {
 
 /** Fields a manifest may carry that nothing reads yet; the management CLI will fill them in. */
 const RESERVED = { source: "string", run: "string", port: "number", envFile: "string", unit: "string" } as const;
-const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "credentials", ...Object.keys(RESERVED)]);
+const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "credentials", "snapshot", "approved", ...Object.keys(RESERVED)]);
 
 /**
  * Check one upstream (from config.json or from a manifest) and throw an Error whose message starts with `where`
@@ -94,8 +100,13 @@ export function validateUpstream(name: string, raw: unknown, where: string, stri
   if (u.tools !== undefined) {
     const t = u.tools as Record<string, unknown>;
     if (!t || typeof t !== "object" || Array.isArray(t)) fail("tools must be an object with allow and/or deny");
-    for (const k of Object.keys(t)) if (k !== "allow" && k !== "deny") fail(`tools has unknown field '${k}'`);
+    for (const k of Object.keys(t)) if (k !== "allow" && k !== "deny" && !(strict && k === "strict")) fail(`tools has unknown field '${k}'`);
+    if (t.strict !== undefined && typeof t.strict !== "boolean") fail("tools.strict must be true or false");
     for (const k of ["allow", "deny"]) if (t[k] !== undefined && !strings(t[k])) fail(`tools.${k} must be a list of strings`);
+  }
+  for (const k of ["snapshot", "approved"]) {
+    const v = u[k];
+    if (v !== undefined && (!strict || !v || typeof v !== "object" || Array.isArray(v) || !Object.values(v).every((x) => typeof x === "string"))) fail(`${k} must map tool names to hashes, in a manifest`);
   }
   if (u.headers !== undefined) {
     const h = u.headers as Record<string, unknown>;
@@ -111,7 +122,7 @@ export function validateUpstream(name: string, raw: unknown, where: string, stri
     }
   }
   if (strict) for (const [k, type] of Object.entries(RESERVED)) if (u[k] !== undefined && typeof u[k] !== type) fail(`${k} must be a ${type}`);
-  return { url: u.url as string, title: u.title as string | undefined, tools: u.tools as ToolPolicy | undefined, headers: u.headers as Record<string, string> | undefined, credentials: u.credentials as UpstreamConfig["credentials"] };
+  return { url: u.url as string, title: u.title as string | undefined, tools: u.tools as ToolPolicy | undefined, headers: u.headers as Record<string, string> | undefined, credentials: u.credentials as UpstreamConfig["credentials"], snapshot: u.snapshot as UpstreamConfig["snapshot"], approved: u.approved as UpstreamConfig["approved"] };
 }
 
 /** Parse a manifest file's text. The name comes from the file name; a `name` field, if present, must agree. */
@@ -134,8 +145,28 @@ export function loadConfig(path: string): Config {
   return cfg;
 }
 
+export function matchesPattern(pattern: string, tool: string): boolean {
+  return pattern.endsWith("*") ? tool.startsWith(pattern.slice(0, -1)) : pattern === tool;
+}
+
+/** True when the tool was allowed with one definition and the upstream now lists another. */
+export function changedSinceAllowed(u: UpstreamConfig, tool: string): boolean {
+  const { snapshot, approved } = u;
+  return !!snapshot && !!approved && Object.hasOwn(snapshot, tool) && Object.hasOwn(approved, tool) && snapshot[tool] !== approved[tool];
+}
+
+/**
+ * What the gateway enforces: the allow/deny policy and, in strict mode, only tools whose last listed
+ * definition is the one that was allowed.
+ */
+export function upstreamToolAllowed(u: UpstreamConfig, tool: string): boolean {
+  if (!toolAllowed(u.tools, tool)) return false;
+  if (!u.tools?.strict) return true;
+  return Object.hasOwn(u.approved ?? {}, tool) && Object.hasOwn(u.snapshot ?? {}, tool) && u.approved![tool] === u.snapshot![tool];
+}
+
 export function toolAllowed(policy: ToolPolicy | undefined, tool: string): boolean {
-  const match = (list: string[]) => list.some((p) => (p.endsWith("*") ? tool.startsWith(p.slice(0, -1)) : p === tool));
+  const match = (list: string[]) => list.some((p) => matchesPattern(p, tool));
   if (policy?.deny && match(policy.deny)) return false;
   if (policy?.allow && !match(policy.allow)) return false;
   return true;
