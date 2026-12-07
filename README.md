@@ -32,10 +32,34 @@ An upstream can ask for its own credentials (see `anylist` in `config.example.js
 5. Publish **only after the tests pass and the config is in place**: `sudo tailscale funnel --bg --https=443 http://127.0.0.1:8092`. Check with `tailscale funnel status`. Turn off with `sudo tailscale funnel --https=443 off`.
 6. claude.ai → Settings → Connectors → Add custom connector → `https://HOST/life-timeline/mcp`. Sign in with Google once.
 
-Add another MCP: add an entry under `upstreams`, restart the service, add its URL as a new connector. Never put a shell or filesystem MCP behind it.
+Add another MCP: drop a manifest in `upstreams.d/` (below), then add its URL as a new connector. No restart. Never put a shell or filesystem MCP behind it.
+
+## Upstream manifests (`upstreams.d/`)
+
+One file per upstream, `upstreams.d/<name>.json`, in the directory named by `upstreamsDir` in config.json (default: `upstreams.d` next to config.json). The file name is the upstream name (lowercase letters, digits, dashes) and the connector URL is `https://HOST/<name>/mcp`. Manifests hold no secrets; `headers` values are the only sensitive thing they can carry, so keep the directory private (mode 700).
+
+```json
+{
+  "title": "Books",
+  "url": "http://127.0.0.1:8094/mcp",
+  "tools": { "allow": ["search", "get_*"], "deny": ["delete_*"] },
+  "headers": { "x-upstream-key": "..." },
+  "credentials": { "title": "Connect Books", "fields": [{ "name": "username", "label": "Email" }, { "name": "password", "label": "Password", "secret": true }] }
+}
+```
+
+- `url` (required): loopback or tailnet only, http or https; anything else is refused.
+- `title`, `tools` (`allow` / `deny`, same rules as above), `headers`, `credentials`: exactly as in the `upstreams` block of config.json.
+- `name` (optional): if present it must equal the file name.
+- Reserved for the management tooling, validated but not used by the gateway yet: `source`, `run`, `port`, `envFile`, `unit`.
+- Unknown fields are an error, so a typo such as `tool` can never silently drop a policy.
+
+The gateway watches the directory and reloads on its own (a short delay, no restart). Adding a file publishes the connector; editing it changes the policy for existing sign-ins at once; deleting it removes the connector and deletes every token, refresh token and stored credential bound to it, even if the same name is added again later. Other connectors' sessions and tokens are never touched. A file that fails validation is logged with its name and the reason and ignored: the last good version stays in force (a file that was never valid adds nothing). Reloads are recorded in the audit log by upstream name only.
+
+The `upstreams` block in config.json keeps working. If a manifest and a config.json entry share a name, the manifest wins and the gateway logs it; deleting the manifest brings the config.json entry back.
 
 ## Tests
 
-`npm test` runs the whole flow against a fake Google and a fake upstream: discovery, locked registration, PKCE, single-use codes, rotation, audience binding, allowlist refusal, tool filtering (JSON and SSE), batch refusal, and that no Claude credential or tool argument leaks upstream or into the log.
+`npm test` runs the whole flow against a fake Google and a fake upstream: discovery, locked registration, PKCE, single-use codes, rotation, audience binding, allowlist refusal, tool filtering (JSON and SSE), batch refusal, manifest add / edit / remove / invalid / name clash / loopback guard with live reload, and that no Claude credential or tool argument leaks upstream or into the log.
 
 Requires Node 22.13+ (`node:sqlite`).
