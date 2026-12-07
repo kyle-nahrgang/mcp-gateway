@@ -11,10 +11,17 @@ import { realExec, type Exec } from "../src/mcpctl/system.js";
 export const PUBLIC = "http://127.0.0.1:1";
 const PROC_HEADER = "  sl  local_address rem_address   st\n";
 
-export const freePort = () => new Promise<number>((ok) => {
+// A server binds its port well after it is chosen, so ports come from below the ephemeral range (where listen(0)
+// and outgoing connections cannot take them meanwhile), in a block per test process.
+let nextPort = 27_000 + (process.pid % 250) * 20;
+const isFree = (port: number) => new Promise<boolean>((ok) => {
   const s = createServer();
-  s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => ok(port)); });
+  s.once("error", () => ok(false));
+  s.listen(port, "127.0.0.1", () => s.close(() => ok(true)));
 });
+export const freePort = async (): Promise<number> => {
+  for (;;) { const port = nextPort++; if (await isFree(port)) return port; }
+};
 
 const words = (line: string) => [...line.matchAll(/"((?:\\.|[^"\\])*)"|(\S+)/g)].map((m) => (m[1] !== undefined ? m[1].replace(/\\(.)/g, "$1") : m[2]).replaceAll("$$", () => "$").replaceAll("%%", "%"));
 
