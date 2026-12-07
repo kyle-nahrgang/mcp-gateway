@@ -58,6 +58,22 @@ The gateway watches the directory and reloads on its own (a short delay, no rest
 
 The `upstreams` block in config.json keeps working. If a manifest and a config.json entry share a name, the manifest wins and the gateway logs it; deleting the manifest brings the config.json entry back.
 
+## Running a stdio-only MCP (`runner`)
+
+Many MCP servers only speak stdio. The runner spawns one and serves it as streamable HTTP on `127.0.0.1`, so it can sit behind the gateway with no hand-written wrapper:
+
+```
+node dist/src/runner-cli.js --port 8101 --env-file ~/.config/books/env -- node /path/to/server.js
+```
+
+Then point a manifest at it (`"url": "http://127.0.0.1:8101/mcp"`). Options: `--cwd DIR`, `--idle-minutes N` (default 30), `--max-sessions N` (default 8).
+
+- Binds to loopback only and rejects requests whose `Host` header is not loopback.
+- One child process per MCP session: the child starts on `initialize` and stops on session end (DELETE), idle timeout, or runner shutdown, so per-user state in a server (a logged-in client, a cache) is never shared between sessions. Beyond the session cap new sessions get 503.
+- The child gets a minimal default environment plus the `KEY=VALUE` lines of the env file, which is read again for each new session (rotate a login without restarting the runner). The path is the only thing configured; values never appear in manifests, logs or the command line. Keep the file mode 600 (the runner warns otherwise).
+- `GET /healthz` answers without starting a child.
+- Library use: `startRunner({ command, args, port, envFile })` from `src/runner.ts`.
+
 ## Tests
 
 `npm test` runs the whole flow against a fake Google and a fake upstream: discovery, locked registration, PKCE, single-use codes, rotation, audience binding, allowlist refusal, tool filtering (JSON and SSE), batch refusal, manifest add / edit / remove / invalid / name clash / loopback guard with live reload, and that no Claude credential or tool argument leaks upstream or into the log.
