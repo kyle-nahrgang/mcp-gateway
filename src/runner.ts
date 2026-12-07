@@ -43,7 +43,7 @@ export function parseEnvFile(text: string): Record<string, string> {
   return v;
 }
 
-interface Session { transport: StreamableHTTPServerTransport; child: StdioClientTransport; last: number; pending: Set<string | number> }
+interface Session { id?: string; dead?: boolean; transport: StreamableHTTPServerTransport; child: StdioClientTransport; last: number; pending: Set<string | number> }
 
 const MAX_BODY = 4 * 1024 * 1024;
 const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
@@ -76,40 +76,49 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
     return env;
   };
 
-  const drop = (sid: string | undefined) => {
-    const s = sid ? sessions.get(sid) : undefined;
-    if (!s || !sid) return;
-    sessions.delete(sid);
-    s.child.close().catch(() => {});
+  // Every session that owns a child, including one still being initialized: shutdown and the cap must see those too.
+  const live = new Set<Session>();
+  const stopping = new Set<Promise<void>>();
+
+  const drop = (s: Session) => {
+    if (!live.delete(s)) return;
+    if (s.id) sessions.delete(s.id);
+    const done: Promise<void> = s.child.close().catch(() => {}).finally(() => stopping.delete(done));
+    stopping.add(done);
     s.transport.close().catch(() => {});
+  };
+
+  // The child is gone: answer what it owed so callers fail fast instead of waiting for a timeout.
+  const fail = (s: Session) => {
+    s.dead = true;
+    const owed = [...s.pending]; s.pending.clear();
+    Promise.all(owed.map((id) => s.transport.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "The MCP process exited" } }).catch(() => {}))).finally(() => drop(s));
   };
 
   async function createSession(): Promise<Session> {
     const child = new StdioClientTransport({ command: opts.command, args: opts.args ?? [], cwd: opts.cwd, env: childEnv(), stderr: "inherit" });
-    let sid: string | undefined;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (id) => { sid = id; sessions.set(id, s); },
+      onsessioninitialized: (id) => { s.id = id; sessions.set(id, s); },
     });
     const s: Session = { transport, child, last: Date.now(), pending: new Set() };
+    live.add(s); // before the first await, so concurrent initializes cannot pass the cap together
     // Pass JSON-RPC messages through untouched in both directions; ids are the caller's own.
     transport.onmessage = (m: JSONRPCMessage) => {
       if ("method" in m && "id" in m && m.id !== undefined) s.pending.add(m.id);
-      child.send(m).catch((e) => log(`runner: child write failed: ${e.message}`));
+      // The child can exit before the first message reaches it; its close event has then already passed.
+      if (s.dead) { fail(s); return; }
+      child.send(m).catch((e) => { log(`runner: child write failed: ${e.message}`); fail(s); });
     };
     child.onmessage = (m: JSONRPCMessage) => {
       if (!("method" in m) && "id" in m) s.pending.delete(m.id as string | number);
       transport.send(m).catch(() => {});
     };
     child.onerror = (e) => log(`runner: child error: ${e.message}`);
-    // If the child dies mid-request, answer what it owed so callers fail fast instead of waiting for a timeout.
-    child.onclose = () => {
-      const owed = [...s.pending]; s.pending.clear();
-      Promise.all(owed.map((id) => transport.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "The MCP process exited" } }).catch(() => {}))).finally(() => drop(sid));
-    };
-    transport.onclose = () => drop(sid);
-    await child.start();
-    await transport.start();
+    child.onclose = () => fail(s);
+    transport.onclose = () => drop(s);
+    try { await child.start(); await transport.start(); }
+    catch (e) { drop(s); throw e; }
     return s;
   }
 
@@ -139,14 +148,15 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
       let body: unknown;
       try { body = await readBody(req); } catch { rpcError(res, 400, -32700, "Parse error"); return; }
       if ((body as { method?: string } | undefined)?.method !== "initialize") { rpcError(res, 400, -32000, "Send initialize first"); return; }
-      if (sessions.size >= maxSessions) { rpcError(res, 503, -32000, "Too many sessions"); return; }
+      if (live.size >= maxSessions) { rpcError(res, 503, -32000, "Too many sessions"); return; }
       let s: Session;
       try { s = await createSession(); } catch (e) { log(`runner: cannot start child: ${(e as Error).message}`); rpcError(res, 502, -32000, "Cannot start the MCP process"); return; }
-      await s.transport.handleRequest(req, res, body);
+      try { await s.transport.handleRequest(req, res, body); }
+      finally { if (!s.id) drop(s); } // initialize was refused: nothing could ever reach or reap this child
     } catch (e) { log(`runner: request failed: ${(e as Error).message}`); rpcError(res, 500, -32603, "Internal error"); }
   });
 
-  const reaper = setInterval(() => { for (const [id, s] of sessions) if (Date.now() - s.last > idleMs) drop(id); }, Math.min(60_000, Math.max(50, idleMs / 4)));
+  const reaper = setInterval(() => { for (const s of sessions.values()) if (Date.now() - s.last > idleMs) drop(s); }, Math.min(60_000, Math.max(50, idleMs / 4)));
   reaper.unref();
 
   await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(opts.port, "127.0.0.1", ok); });
@@ -157,9 +167,11 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
     sessions: () => sessions.size,
     close: async () => {
       clearInterval(reaper);
-      for (const id of [...sessions.keys()]) drop(id);
       server.closeAllConnections();
-      await new Promise<void>((r) => server.close(() => r()));
+      const closed = new Promise<void>((r) => server.close(() => r()));
+      for (const s of [...live]) drop(s);
+      // Wait for the children (the SDK escalates to SIGKILL), so a caller that exits next leaves none behind.
+      await Promise.all([closed, ...stopping]);
     },
   };
 }

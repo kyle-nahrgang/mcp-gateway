@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
@@ -100,6 +100,7 @@ test("idle sessions are reaped and their child stopped", async () => {
   assert.equal(r.sessions(), 0);
   await until(() => !alive(pid));
   assert.equal(alive(pid), false);
+  await c.close();
   await r.close();
 });
 
@@ -126,4 +127,46 @@ test("a child that exits ends its session", async () => {
   await until(() => r.sessions() === 0);
   assert.equal(r.sessions(), 0);
   await r.close();
+});
+
+// A child that records its pid and then waits on stdin, like a real server.
+const pidScript = (name: string) => {
+  const path = join(dir, `${name}.mjs`), out = join(dir, `${name}.pid`);
+  writeFileSync(path, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(out)}, String(process.pid)); process.stdin.resume();`);
+  return { path, pid: async () => { await until(() => existsSync(out) && readFileSync(out, "utf8") !== ""); return Number(readFileSync(out, "utf8")); } };
+};
+const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } };
+const post = (r: Runner, accept = "application/json, text/event-stream") => fetch(url(r), { method: "POST", headers: { "content-type": "application/json", accept }, body: JSON.stringify(initialize) });
+
+test("a refused initialize stops its child and frees its slot", async () => {
+  const child = pidScript("refused");
+  const r = await startRunner({ command: process.execPath, args: [child.path], port: 0, maxSessions: 1, log: () => {} });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await post(r, "application/json")).status, 406, "not 503: the slot was freed");
+    const pid = await child.pid();
+    await until(() => !alive(pid));
+    assert.equal(alive(pid), false);
+  } finally { await r.close(); }
+});
+
+test("close stops a child whose initialize was never answered, and waits for it", async () => {
+  const child = pidScript("silent");
+  const r = await startRunner({ command: process.execPath, args: [child.path], port: 0, log: () => {} });
+  const res = await post(r);
+  const pid = await child.pid();
+  await r.close();
+  assert.equal(alive(pid), false);
+  await res.body?.cancel().catch(() => {});
+});
+
+test("a child that exits at once never leaves a request unanswered", async () => {
+  const r = await startRunner({ command: "true", port: 0, maxSessions: 1, log: () => {} });
+  try {
+    for (let i = 0; i < 25; i++) {
+      const res = await post(r);
+      assert.notEqual(res.status, 503);
+      await res.text(); // ends only if the runner answered or gave up
+      await until(() => r.sessions() === 0);
+    }
+  } finally { await r.close(); }
 });
