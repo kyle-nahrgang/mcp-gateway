@@ -18,7 +18,7 @@ import { hints } from "../mcpctl/refresh.js";
 import { realExec, settings, type Exec } from "../mcpctl/system.js";
 import { snapshotOf } from "../toolsnapshot.js";
 import { editEnv, envKeys } from "./envfile.js";
-import { addPage, detailPage, listPage, page, resultPage, esc, type Detail, type Row } from "./pages.js";
+import { addPage, detailPage, esc, listPage, page, SCRIPT_HASH, type Detail, type Flash, type Row } from "./pages.js";
 
 export interface AdminOptions {
   port: number;
@@ -35,7 +35,7 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const MAX_BODY = 64 * 1024;
 const HEADERS = {
   "content-type": "text/html; charset=utf-8",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  "content-security-policy": `default-src 'none'; script-src ${SCRIPT_HASH}; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
@@ -56,6 +56,14 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
   const secret = randomBytes(32);
   const token = (user: string) => createHmac("sha256", secret).update(user).digest("hex");
   let busy: string | undefined;
+  // What the last changes printed, shown once on the page each one returns to.
+  const flashes = new Map<string, Flash>();
+  const goTo = (path: string, flash: Flash): { location: string } => {
+    const id = randomBytes(9).toString("base64url");
+    flashes.set(id, flash);
+    if (flashes.size > 20) flashes.delete(flashes.keys().next().value!);
+    return { location: `${path}?done=${id}` };
+  };
 
   /** A context whose command output is collected for the result page. */
   function context(out: string[]): Context {
@@ -171,7 +179,8 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
     const taken = upstreamNames(context([]).config()).names;
     if (taken.includes(name)) throw new CliError(`'${name}' exists already`);
     // `--flag=value`, so that nothing typed here can be read as another flag.
-    return [`--${get("kind") === "npm" ? "npm" : "git"}=${source}`, `--run=${run}`,
+    const isGit = /^(https?|ssh|git|file):|^\/|^-|@[^/]+:/.test(source);
+    return [`--${isGit ? "git" : "npm"}=${source}`, `--run=${run}`,
       ...(get("ref") ? [`--ref=${get("ref")}`] : []), ...(body.has("http") ? ["--http"] : []), ...(get("install") ? [`--install=${get("install")}`] : []),
       ...get("keys").split(/[\s,]+/).filter(Boolean).map((k) => `--env-key=${k}`), "--", name];
   };
@@ -182,8 +191,10 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
     catch { log("admin: could not write the audit log"); }
   }
 
-  /** Run one change at a time and show what it printed. */
-  async function change(user: string, action: string, name: string, work: (ctx: Context) => Promise<void>, back: string): Promise<string> {
+  const DONE: Record<string, string> = { add: "Installed", keys: "Keys saved", tools: "Tools saved", restart: "Restarted", update: "Update finished", rollback: "Rolled back", doctor: "All checks passed", remove: "Removed" };
+
+  /** Run one change at a time, then return to the page it came from with what it printed. */
+  async function change(user: string, action: string, name: string, work: (ctx: Context) => Promise<void>, back: string): Promise<{ location: string }> {
     if (busy) throw new Refused(409, `Still working on: ${busy}. Try again shortly.`);
     busy = `${action} ${name}`;
     const out: string[] = [];
@@ -195,20 +206,23 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
     audit(ctx, user, action, name, ok);
     // A failed install may have left nothing to go back to.
     const target = ok || upstreamNames(ctx.config()).names.includes(name) ? back : "/add";
-    return resultPage(`${action}: ${name}`, ok, out.join("\n"), target);
+    return goTo(target, { ok, message: ok ? DONE[action] : `${action} did not succeed`, output: out.join("\n") });
   }
 
-  async function route(method: string, path: string, user: string, body: URLSearchParams): Promise<string> {
+  async function route(method: string, path: string, query: URLSearchParams, user: string, body: URLSearchParams): Promise<string | { location: string }> {
     if (method === "GET") {
-      if (path === "/") return listPage(await rows(context([])));
-      if (path === "/add") return addPage(token(user));
+      const id = query.get("done") ?? "";
+      const flash = flashes.get(id);
+      flashes.delete(id);
+      if (path === "/") return listPage(await rows(context([])), flash);
+      if (path === "/add") return addPage(token(user), flash);
       const name = /^\/mcp\/([^/]+)$/.exec(path)?.[1];
-      if (name && NAME.test(name) && upstreamNames(context([]).config()).names.includes(name)) return detailPage(await detail(context([]), name), token(user));
+      if (name && NAME.test(name) && upstreamNames(context([]).config()).names.includes(name)) return detailPage(await detail(context([]), name), token(user), flash);
       throw new Refused(404, "No such page.");
     }
     if (path === "/add") {
       let args: string[];
-      try { args = addArgs(body); } catch (e) { return resultPage("add", false, clean((e as Error).message, 400), "/add"); }
+      try { args = addArgs(body); } catch (e) { return goTo("/add", { ok: false, message: clean((e as Error).message, 400), output: "" }); }
       const name = args.at(-1)!;
       return change(user, "add", name, (ctx) => add.run(args, ctx), `/mcp/${name}`);
     }
@@ -224,7 +238,7 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
       case "rollback": return change(user, verb, name, (ctx) => rollback.run([name], ctx), back);
       case "doctor": return change(user, verb, name, (ctx) => doctor.run([name], ctx), back);
       default:
-        if (body.get("confirm") !== name) return resultPage("remove", false, "The name did not match; nothing was removed.", back);
+        if (body.get("confirm") !== name) return goTo(back, { ok: false, message: "The name did not match; nothing was removed.", output: "" });
         return change(user, verb, name, (ctx) => remove.run([name, ...(body.has("deleteEnv") ? ["--delete-env"] : [])], ctx), "/");
     }
   }
@@ -256,7 +270,10 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
         const given = Buffer.from(body.get("csrf") ?? ""), wanted = Buffer.from(token(user));
         if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) throw new Refused(403, "This page is out of date. Open it again.");
       }
-      send(200, await route(method, (req.url ?? "/").split("?")[0], user, body));
+      const url = new URL(req.url ?? "/", origin);
+      const result = await route(method, (req.url ?? "/").split("?")[0], url.searchParams, user, body);
+      if (typeof result === "string") send(200, result);
+      else res.writeHead(303, { location: result.location, "cache-control": "no-store" }).end();
     } catch (e) {
       if (e instanceof Refused) return send(e.status, page("Sorry", `<p>${esc(e.message)}</p>`));
       log(`admin: ${clean((e as Error).message, 300)}`);

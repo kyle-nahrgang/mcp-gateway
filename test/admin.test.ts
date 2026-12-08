@@ -33,7 +33,12 @@ function call(path: string, o: { method?: string; headers?: Record<string, strin
   });
 }
 const csrf = async (path = "/add") => /name="csrf" value="([0-9a-f]+)"/.exec((await call(path)).text)![1];
-const post = async (path: string, form: [string, string][], from = "/add") => call(path, { form: [["csrf", await csrf(from)], ...form] });
+// A change answers with a redirect; follow it to the page that shows the outcome.
+const post = async (path: string, form: [string, string][], from = "/add") => {
+  const r = await call(path, { form: [["csrf", await csrf(from)], ...form] });
+  assert.equal(r.status, 303, r.text);
+  return call(String(r.headers.location));
+};
 const envFile = join(root, "envs", "books", "env");
 
 before(async () => {
@@ -59,16 +64,16 @@ test("only an allowed Tailscale login, on the right address, gets in", async () 
 });
 
 test("add, enter a key, choose tools, remove; no value ever comes back", async () => {
-  const untrusted = await post("/add", [["name", "books"], ["kind", "git"], ["source", repo.dir], ["run", "node server.mjs"]]);
+  const untrusted = await post("/add", [["name", "books"], ["source", repo.dir], ["run", "node server.mjs"]]);
   assert.match(untrusted.text, /confirm that you trust/);
   assert.ok(!existsSync(join(root, "upstreams.d", "books.json")));
 
-  const added = await post("/add", [["name", "books"], ["kind", "git"], ["source", repo.dir], ["run", "node server.mjs"], ["http", "on"], ["keys", "API_TOKEN"], ["trust", "on"]]);
-  assert.match(added.text, /Done\./, added.text);
+  const added = await post("/add", [["name", "books"], ["source", repo.dir], ["run", "node server.mjs"], ["http", "on"], ["keys", "API_TOKEN"], ["trust", "on"]]);
+  assert.match(added.text, /<b>Installed<\/b>/, added.text);
   assert.deepEqual(host.manifest("books").tools, { allow: [] });
 
   const saved = await post("/mcp/books/keys", [["value:API_TOKEN", "SECRET-ONE $x \\y"], ["newkey0", "OTHER"], ["newvalue0", "SECRET-TWO's"]], "/mcp/books");
-  assert.match(saved.text, /Done\./, saved.text);
+  assert.match(saved.text, /<b>Keys saved<\/b>/, saved.text);
   assert.doesNotMatch(saved.text, /SECRET/);
   assert.deepEqual(parseEnvFile(readFileSync(envFile, "utf8")), { API_TOKEN: "SECRET-ONE $x \\y", OTHER: "SECRET-TWO's" });
   assert.equal(statSync(envFile).mode & 0o777, 0o600);
@@ -76,7 +81,8 @@ test("add, enter a key, choose tools, remove; no value ever comes back", async (
   const detail = await call("/mcp/books");
   assert.match(detail.text, /API_TOKEN/);
   assert.match(detail.text, /<b>search<\/b>/);
-  assert.doesNotMatch(detail.text, /SECRET|<script/);
+  assert.doesNotMatch(detail.text, /SECRET/);
+  assert.equal(detail.text.match(/<script>/g)?.length, 1);
 
   const boxes = [...detail.text.matchAll(/name="tool" value="([^"]+)"/g)].map((m) => m[1]);
   const search = boxes.find((b) => b.endsWith(" search"))!;
@@ -87,7 +93,7 @@ test("add, enter a key, choose tools, remove; no value ever comes back", async (
 
   assert.match((await call("/")).text, /1 of 2/);
   assert.match((await post("/mcp/books/remove", [["confirm", "wrong"]], "/mcp/books")).text, /nothing was removed/);
-  assert.match((await post("/mcp/books/remove", [["confirm", "books"]], "/mcp/books")).text, /Done\./);
+  assert.match((await post("/mcp/books/remove", [["confirm", "books"]], "/mcp/books")).text, /<b>Removed<\/b>/);
   assert.ok(!existsSync(join(root, "upstreams.d", "books.json")));
 
   const audit = readFileSync(join(root, "data", "audit.log"), "utf8");
@@ -96,7 +102,7 @@ test("add, enter a key, choose tools, remove; no value ever comes back", async (
 });
 
 test("typed text cannot become another flag, and names are escaped", async () => {
-  const r = await post("/add", [["name", "evil"], ["kind", "git"], ["source", "--dry-run"], ["run", "<img src=x>"], ["trust", "on"]]);
+  const r = await post("/add", [["name", "evil"], ["source", "--dry-run"], ["run", "<img src=x>"], ["trust", "on"]]);
   assert.match(r.text, /did not succeed/);
   assert.doesNotMatch(r.text, /<img/);
   assert.equal((await call("/mcp/../etc")).status, 404);
