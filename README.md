@@ -82,6 +82,18 @@ mcpctl remove books                    # keeps the env file; --delete-env remove
 - A gateway older than this rejects manifests that use `http`, `install` or `autoOk`: update and restart it first.
 - Directories and programs can be redirected with `MCPCTL_APPS_DIR`, `MCPCTL_UNIT_DIR`, `MCPCTL_ENV_DIR`, `MCPCTL_PORTS` (`from-to`), `MCPCTL_SYSTEMCTL`, `MCPCTL_NPM`, `MCPCTL_CLAUDE`, `MCPCTL_TAILSCALE`, `MCPCTL_GATEWAY_UNIT`.
 
+## Admin pages (optional)
+
+A small web UI to list, add, configure and remove upstreams, and to enter their keys. Values are write-only: the pages show which keys are set, never what they hold.
+
+It is a separate process (`deploy/mcp-admin.service`) that listens on loopback and has no login of its own. Publish it to your tailnet only, which also tells it who is asking:
+
+```
+sudo tailscale serve --bg --https=8445 http://127.0.0.1:8095
+```
+
+Put `admin.json` next to config.json: `{ "origin": "https://your-host.your-tailnet.ts.net:8445", "users": ["your-tailscale-login"] }`. **Never put it on Funnel**: whoever reaches these pages can install code on the host. It refuses requests that Funnel forwards, requires one of the listed logins, and checks Host, Origin and a form token. A process already running on the host can imitate Tailscale's headers, so this does not protect against local users or against the upstreams themselves.
+
 ## Updating (`mcpctl update`)
 
 ```

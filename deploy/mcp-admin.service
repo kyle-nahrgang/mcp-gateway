@@ -1,0 +1,15 @@
+[Unit]
+Description=MCP gateway admin pages (loopback; publish with "tailscale serve", never Funnel)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/workspace/mcp-gateway
+Environment=GATEWAY_CONFIG=%h/.config/mcp-gateway/config.json
+ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning dist/src/admin-cli.js
+Restart=on-failure
+RestartSec=3
+# No sandbox settings: it installs and restarts services as you, which they would prevent.
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

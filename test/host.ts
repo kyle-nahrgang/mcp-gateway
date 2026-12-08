@@ -147,7 +147,7 @@ export function makeHost(prefix: string) {
   }));
 
   return {
-    root, env, calls, running, flags, mcpctl, writeConfig,
+    root, env, calls, running, flags, mcpctl, writeConfig, exec,
     out: () => output.join("\n"),
     manifest: (name: string) => JSON.parse(readFileSync(join(root, "upstreams.d", `${name}.json`), "utf8")),
     close: async () => { for (const unit of [...running.keys()]) await stop(unit); rmSync(root, { recursive: true, force: true }); },
